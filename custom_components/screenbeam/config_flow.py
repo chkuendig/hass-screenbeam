@@ -154,6 +154,11 @@ class ScreenBeamConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
         """Handle rejected credentials."""
+        entry = self._get_reauth_entry()
+        self.context["title_placeholders"] = {
+            "name": entry.title,
+            "host": entry.data[CONF_HOST],
+        }
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
@@ -184,6 +189,10 @@ class ScreenBeamConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Change the address or credentials of an adapter."""
         entry = self._get_reconfigure_entry()
+        self.context["title_placeholders"] = {
+            "name": entry.title,
+            "host": entry.data[CONF_HOST],
+        }
         errors: dict[str, str] = {}
         if user_input is not None:
             identity, errors = await self._async_validate(

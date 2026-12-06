@@ -114,8 +114,11 @@ each node's MAC and MoCA version from `0x16`, and the PHY rates from each node's
 rate) report in `0x1D`. The decoding lives in [`decode.py`](custom_components/screenbeam/decode.py),
 with tests against replies captured from a pair of ECB7250s in [`tests/`](tests).
 
+Run the integration tests with the `pytest-homeassistant` version matching Home Assistant.
+
 ```sh
-python -m pytest tests     # or: python tests/test_decode.py
+python -c 'import homeassistant; import pytest; raise SystemExit(pytest.main())' -o asyncio_mode=auto tests
+python tests/test_decode.py  # Decoder-only checks without Home Assistant
 ```
 
 The adapters also offer a telnet diagnostic shell, which is off by default. The integration does

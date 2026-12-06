@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 import time
+from types import MappingProxyType
+from typing import Any
+from weakref import WeakKeyDictionary
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_SCAN_INTERVAL
@@ -22,6 +25,19 @@ from .decode import Identity, PacketRates, Status, counters_reset, packet_rates
 _LOGGER = logging.getLogger(__name__)
 
 type ScreenBeamConfigEntry = ConfigEntry[ScreenBeamCoordinator]
+
+_AUTH_GRACE_SECONDS = 180
+_AUTH_MIN_ATTEMPTS = 3
+_AUTH_FAILURES_KEY = f"{DOMAIN}_auth_failures"
+
+
+@dataclass
+class _AuthFailures:
+    """Consecutive rejected attempts for the current entry data."""
+
+    entry_data: MappingProxyType[str, Any]
+    first_at: float
+    attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -53,6 +69,11 @@ class ScreenBeamCoordinator(DataUpdateCoordinator[ScreenBeamData]):
             ),
         )
         self.client = client
+        # Setup retries recreate the coordinator. Weak keys let removed entries
+        # drop their history without an explicit removal hook.
+        self._auth_failures: WeakKeyDictionary[ScreenBeamConfigEntry, _AuthFailures] = (
+            hass.data.setdefault(_AUTH_FAILURES_KEY, WeakKeyDictionary())
+        )
         self._previous: tuple[Status, float] | None = None
         # Firmware versions that answered HTTP 400 to ethInfo (before 1.18),
         # so they are asked once per setup instead of on every poll.
@@ -60,14 +81,32 @@ class ScreenBeamCoordinator(DataUpdateCoordinator[ScreenBeamData]):
         # Seeded from the restored "Last counter reset" sensor.
         self.counters_reset_at: datetime | None = None
 
+    def _poll_error(self, err: ScreenBeamError) -> UpdateFailed | ConfigEntryAuthFailed:
+        entry = self.config_entry
+        if not isinstance(err, ScreenBeamAuthError):
+            self._auth_failures.pop(entry, None)
+            return UpdateFailed(str(err))
+
+        now = time.monotonic()
+        failures = self._auth_failures.get(entry)
+        if failures is None or failures.entry_data is not entry.data:
+            failures = self._auth_failures[entry] = _AuthFailures(entry.data, now)
+        failures.attempts += 1
+        if (
+            failures.attempts >= _AUTH_MIN_ATTEMPTS
+            and now - failures.first_at >= _AUTH_GRACE_SECONDS
+        ):
+            self._auth_failures.pop(entry, None)
+            return ConfigEntryAuthFailed(str(err))
+        return UpdateFailed(str(err))
+
     async def _async_setup(self) -> None:
         try:
             self.identity = await self.client.async_get_identity()
-        except ScreenBeamAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
         except ScreenBeamError as err:
-            raise UpdateFailed(str(err)) from err
+            raise self._poll_error(err) from err
         if format_mac(self.identity.mac) != self.config_entry.unique_id:
+            self._auth_failures.pop(self.config_entry, None)
             # The address now belongs to a different adapter.
             raise UpdateFailed(
                 f"{self.client.host} answers as {self.identity.mac}, not"
@@ -79,11 +118,10 @@ class ScreenBeamCoordinator(DataUpdateCoordinator[ScreenBeamData]):
             status = await self.client.async_get_status(
                 chip=self.identity.chip, no_eth_firmware=self._no_eth_firmware
             )
-        except ScreenBeamAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
         except ScreenBeamError as err:
-            raise UpdateFailed(str(err)) from err
+            raise self._poll_error(err) from err
 
+        self._auth_failures.pop(self.config_entry, None)
         if status.eth_ports is None:
             self._no_eth_firmware.add(status.firmware)
         if self.data is not None and (
